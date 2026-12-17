@@ -1,0 +1,119 @@
+name: Build Aseprite (Linux)
+
+on:
+  workflow_dispatch:
+    inputs:
+      aseprite_version:
+        description: 'Aseprite Release Tag (e.g., v1.3.17)'
+        required: true
+        default: 'v1.3.17'
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v6
+
+      - name: Install Linux Dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y \
+            g++ clang cmake ninja-build unzip \
+            libx11-dev libxcursor-dev libxi-dev libxrandr-dev \
+            libgl1-mesa-dev libfontconfig1-dev libfreetype6-dev \
+            libharfbuzz-dev libpixman-1-dev zlib1g-dev
+
+      - name: Clone Aseprite Source
+        run: |
+          git clone --recursive --depth 1 --branch "${{ github.event.inputs.aseprite_version }}" https://github.com/aseprite/aseprite.git
+
+      - name: Download Skia (Linux)
+        run: |
+          SKIA_TAG_FILE="$GITHUB_WORKSPACE/aseprite/laf/misc/skia-tag.txt"
+          if [ -f "$SKIA_TAG_FILE" ]; then
+            SKIA_TAG=$(tr -d '[:space:]' < "$SKIA_TAG_FILE")
+          fi
+          SKIA_TAG="${SKIA_TAG:-m124-08a5439a6b}"
+          SKIA_ZIP="Skia-Linux-Release-x64-libstdc++.zip"
+          SKIA_URL="https://github.com/aseprite/skia/releases/download/${SKIA_TAG}/${SKIA_ZIP}"
+          echo "Downloading Skia release ($SKIA_TAG) from $SKIA_URL"
+          wget -q "$SKIA_URL" -O "$SKIA_ZIP"
+          mkdir -p skia
+          unzip -q "$SKIA_ZIP" -d skia
+
+      - name: Configure Build
+        run: |
+          export CC=clang
+          export CXX=clang++
+          cmake -G Ninja \
+            -S "$GITHUB_WORKSPACE/aseprite" \
+            -B "$GITHUB_WORKSPACE/build" \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_CXX_FLAGS=-stdlib=libstdc++ \
+            -DCMAKE_EXE_LINKER_FLAGS=-stdlib=libstdc++ \
+            -DLAF_BACKEND=skia \
+            -DSKIA_DIR="$GITHUB_WORKSPACE/skia" \
+            -DSKIA_LIBRARY_DIR="$GITHUB_WORKSPACE/skia/out/Release-x64" \
+            -DENABLE_UPDATER=OFF \
+            -DENABLE_TESTS=OFF
+
+      - name: Compile
+        run: |
+          ninja -C "$GITHUB_WORKSPACE/build" -j "$(nproc)"
+
+      - name: Create Portable Package
+        run: |
+          VERSION="${{ github.event.inputs.aseprite_version }}"
+          echo '# This file is here so Aseprite behaves as a portable program' > "$GITHUB_WORKSPACE/build/bin/aseprite.ini"
+          tar -czf "$GITHUB_WORKSPACE/aseprite-${VERSION}-linux-portable.tar.gz" -C "$GITHUB_WORKSPACE/build/bin" .
+
+      - name: Build .deb Package
+        run: |
+          VERSION="${{ github.event.inputs.aseprite_version }}"
+          VERSION_CLEAN="${VERSION#v}"
+
+          rm -rf "$GITHUB_WORKSPACE/aseprite_deb"
+          mkdir -p \
+            "$GITHUB_WORKSPACE/aseprite_deb/opt/aseprite" \
+            "$GITHUB_WORKSPACE/aseprite_deb/usr/bin" \
+            "$GITHUB_WORKSPACE/aseprite_deb/usr/share/applications" \
+            "$GITHUB_WORKSPACE/aseprite_deb/DEBIAN"
+
+          cp -r "$GITHUB_WORKSPACE/build/bin/." "$GITHUB_WORKSPACE/aseprite_deb/opt/aseprite/"
+          ln -s /opt/aseprite/aseprite "$GITHUB_WORKSPACE/aseprite_deb/usr/bin/aseprite"
+
+          cat <<EOF > "$GITHUB_WORKSPACE/aseprite_deb/DEBIAN/control"
+          Package: aseprite
+          Version: ${VERSION_CLEAN}
+          Section: graphics
+          Priority: optional
+          Architecture: amd64
+          Maintainer: Aseprite Builder
+          Description: Animated sprite editor & pixel art tool
+           Aseprite is a pixel art tool to create 2D animations, sprites, and any kind of graphics for games.
+          EOF
+
+          cat <<EOF > "$GITHUB_WORKSPACE/aseprite_deb/usr/share/applications/aseprite.desktop"
+          [Desktop Entry]
+          Name=Aseprite
+          Comment=Animated sprite editor & pixel art tool
+          Exec=/opt/aseprite/aseprite
+          Icon=/opt/aseprite/data/icons/ase64.png
+          Terminal=false
+          Type=Application
+          Categories=Graphics;2DGraphics;RasterGraphics;
+          EOF
+
+          dpkg-deb --build "$GITHUB_WORKSPACE/aseprite_deb" "$GITHUB_WORKSPACE/aseprite-${VERSION}-linux.deb"
+
+      - name: Upload Linux Artifacts
+        uses: actions/upload-artifact@v6
+        with:
+          name: Aseprite-${{ github.event.inputs.aseprite_version }}-Linux-Builds
+          path: |
+            aseprite-*-linux.deb
+            aseprite-*-linux-portable.tar.gz
